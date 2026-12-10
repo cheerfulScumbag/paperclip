@@ -1,0 +1,39 @@
+--- a/server/src/services/agent-execution-stop.ts
++++ b/server/src/services/agent-execution-stop.ts
+@@ -2,11 +2,25 @@
+ import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
+ import { runUsedConversationAdapter } from "./conversation-continuation.js";
+ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
++import { environmentLeases, executionAdmissions, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+ import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
+ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+ import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+ import { isRefusedAtExecutionStart } from "./execution-start-refusal.js";
++import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
++
++async function wasSuppressedBeforeRepairDispatch(db: Db, run: typeof heartbeatRuns.$inferSelect) {
++  // The repair gate cancels before entering the adapter and settles its unused reservation.
++  if (run.errorCode !== "legacy_disposition_repair_suppressed" || run.executionStage !== "settled" ||
++      run.usageJson?.accountingProviderWorkStarted !== false || run.processStartedAt ||
++      run.sessionIdAfter || run.externalRunId || run.nativeSessionId || run.nativeIssueId) return false;
++  const [admission] = await db.select({ id: executionAdmissions.runId }).from(executionAdmissions)
++    .where(and(eq(executionAdmissions.companyId, run.companyId), eq(executionAdmissions.runId, run.id))).limit(1);
++  if (admission) return false;
++  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
++    .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate())).limit(1);
++  return !event;
++}
+ 
+ /** Cancellation changes admission. Process and lease evidence controls cleanup. */
+ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
+@@ -66,7 +80,8 @@
+         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
+         !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id)) &&
+-        !await isRefusedAtExecutionStart(db, run)) return "legacy_stop_unproven";
++        !await isRefusedAtExecutionStart(db, run) &&
++        (coordinators.some(row => row.runId === run.id) || !await wasSuppressedBeforeRepairDispatch(db, run))) return "legacy_stop_unproven";
+   }
+   // Release an expired owner only after its cancelled execution has stop proof.
+   for (const coordinator of abandoned) {

@@ -1,0 +1,12 @@
+FROM paperclip-local:routine-parent-lock-1d7e84234d48-v2
+WORKDIR /app
+ARG PATCH_SHA256=18da7a6ce327a7d43fb1858cbb35db1bf39daddc1d518e1a8ed53cdaa1fc26b5
+COPY legacy-repair-stop.patch /tmp/legacy-repair-stop.patch
+RUN printf '%s  %s\n' "$PATCH_SHA256" /tmp/legacy-repair-stop.patch | sha256sum -c - \
+    && git apply --check /tmp/legacy-repair-stop.patch \
+    && git apply /tmp/legacy-repair-stop.patch \
+    && node scripts/run-tsc.mjs -p server/tsconfig.json --noCheck \
+    && cp -R packages/paperclip-runner/dist/. server/dist/vendor/paperclip-runner/ \
+    && node server/scripts/bundle-runtime.mjs \
+    && rm /tmp/legacy-repair-stop.patch
+LABEL io.stickemup.paperclip.legacy-repair-stop-sha256="${PATCH_SHA256}"

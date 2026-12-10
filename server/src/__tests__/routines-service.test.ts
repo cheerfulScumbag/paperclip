@@ -251,6 +251,96 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(f.wakeups).toEqual([]);
   });
 
+  async function seedParentedAgentRoutine(options?: Parameters<typeof seedFixture>[0]) {
+    const f = await seedFixture(options);
+    const editorId = randomUUID();
+    await db.insert(agents).values({
+      id: editorId, companyId: f.companyId, name: "Routine author", status: "active", adapterType: "process",
+    });
+    const parent = await f.issueSvc.create(f.companyId, {
+      title: "Routine parent", status: "todo", assigneeAgentId: f.agentId, projectId: f.projectId,
+    });
+    await f.svc.update(f.routine.id, {
+      description: "Agent-authored scheduled instructions", parentIssueId: parent.id,
+    }, { agentId: editorId });
+    return { ...f, editorId, parent };
+  }
+
+  it("dispatches an agent-authored routine without blocking its own issue transaction", async () => {
+    const f = await seedParentedAgentRoutine();
+    const run = await f.svc.runRoutine(f.routine.id, { source: "api" }, {});
+    expect(run.status, run.failureReason ?? undefined).toBe("issue_created");
+    expect(run.linkedIssueId).toBeTruthy();
+    expect(f.wakeups).toHaveLength(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+    expect(issue.parentId).toBe(f.parent.id);
+    expect(issue.executionRunId).toBeTruthy();
+  });
+
+  it("dispatches an agent-authored parented routine through the real schedule tick", async () => {
+    const f = await seedParentedAgentRoutine();
+    const { trigger } = await f.svc.createTrigger(f.routine.id, {
+      kind: "schedule", enabled: true, cronExpression: "0 9 * * *", timezone: "Europe/London",
+    }, { agentId: f.editorId });
+    await db.update(routineTriggers).set({ nextRunAt: new Date(Date.now() - 1000) }).where(eq(routineTriggers.id, trigger.id));
+    expect(await f.svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+    const runs = await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id));
+    expect(runs).toMatchObject([{ status: "issue_created", source: "schedule" }]);
+    expect(f.wakeups).toHaveLength(1);
+  });
+
+  it("dispatches a parented routine manually for its agent author", async () => {
+    const f = await seedParentedAgentRoutine();
+    const run = await f.svc.runRoutine(f.routine.id, { source: "manual" }, { agentId: f.editorId });
+    expect(run.status, run.failureReason ?? undefined).toBe("issue_created");
+    expect(f.wakeups).toHaveLength(1);
+  });
+
+  it("keeps parent ownership and author permissions locked while a parented routine dispatches", async () => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const f = await seedParentedAgentRoutine({ wakeup: async () => { enter(); await gate; return null; } });
+    const pending = f.svc.runRoutine(f.routine.id, { source: "api" }, {});
+    try {
+      await entered;
+      await expect(db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '100ms'`);
+        await tx.update(issues).set({ assigneeAgentId: f.editorId }).where(eq(issues.id, f.parent.id));
+      })).rejects.toMatchObject({ cause: { code: "55P03" } });
+      await expect(db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '100ms'`);
+        await tx.update(agents).set({ permissions: { interactions: { canAssignTasksToAgents: false } } }).where(eq(agents.id, f.editorId));
+      })).rejects.toMatchObject({ cause: { code: "55P03" } });
+    } finally {
+      release();
+      await pending;
+    }
+    await db.update(agents).set({ permissions: { interactions: { canAssignTasksToAgents: false } } }).where(eq(agents.id, f.editorId));
+    await expect(f.svc.runRoutine(f.routine.id, { source: "api" }, {})).rejects.toMatchObject({
+      status: 403, details: expect.objectContaining({ permission: "canAssignTasksToAgents" }),
+    });
+  });
+
+  it("coalesces concurrent parented routine dispatches without duplicate work", async () => {
+    const f = await seedParentedAgentRoutine();
+    const runs = await Promise.all([
+      f.svc.runRoutine(f.routine.id, { source: "api" }, {}),
+      f.svc.runRoutine(f.routine.id, { source: "api" }, {}),
+    ]);
+    expect(runs.map(run => run.status).sort()).toEqual(["coalesced", "issue_created"]);
+    expect(f.wakeups).toHaveLength(1);
+  });
+
+  it("cleans up a parented routine child when queueing the wake fails", async () => {
+    const f = await seedParentedAgentRoutine({ wakeup: async () => { throw new Error("Synthetic queued wake refusal"); } });
+    const run = await f.svc.runRoutine(f.routine.id, { source: "api" }, {});
+    expect(run.status).toBe("failed");
+    expect(run.failureReason).toContain("Synthetic queued wake refusal");
+    expect((await db.select().from(issues).where(eq(issues.companyId, f.companyId))).map(issue => issue.id)).toEqual([f.parent.id]);
+  });
+
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
     const f = await seedFixture();
     const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;

@@ -1,0 +1,13 @@
+ARG BASE_IMAGE=paperclip-local:homefix-448d75f393
+FROM ${BASE_IMAGE}
+WORKDIR /app
+ARG PATCH_SHA256=1d7e84234d48599d00405c0d17498ea7dcc558cb3bda60dead56aec0b2f82da2
+COPY routine-parent-lock.patch /tmp/routine-parent-lock.patch
+RUN printf '%s  %s\n' "$PATCH_SHA256" /tmp/routine-parent-lock.patch | sha256sum -c - \
+    && git apply --check /tmp/routine-parent-lock.patch \
+    && git apply /tmp/routine-parent-lock.patch \
+    && node scripts/run-tsc.mjs -p server/tsconfig.json --noCheck \
+    && cp -R packages/paperclip-runner/dist/. server/dist/vendor/paperclip-runner/ \
+    && node server/scripts/bundle-runtime.mjs \
+    && rm /tmp/routine-parent-lock.patch
+LABEL io.stickemup.paperclip.routine-parent-lock-sha256="${PATCH_SHA256}"

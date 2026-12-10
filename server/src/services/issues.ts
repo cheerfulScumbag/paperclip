@@ -10573,7 +10573,7 @@ export function issueService(db: Db) {
           companyId, actorAgentId: issueData.createdByAgentId,
           operation: "assign", targetAgentId: issueData.assigneeAgentId,
           assigneeUserId: issueData.assigneeUserId, parentIssueId: requestedParentId,
-          texts: [resolvedTitle, issueData.description ?? "", initialPlan ?? ""], lock: true,
+          texts: [resolvedTitle, issueData.description ?? "", initialPlan ?? ""], lock: true, taskLock: "share",
         });
         const parentResolution = confirmPlacement(
           await resolveNewTaskParent(tx, companyId, requestedParentId, parentDepthPolicy),
